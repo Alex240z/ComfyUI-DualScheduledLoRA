@@ -1,0 +1,14 @@
+[project]
+name = "comfyui-dualscheduledlora"
+description = "Per-step LoRA strength scheduler for ComfyUI with an interactive step editor and per-step Hook (BF16 runtime hook) vs Bake (native ModelPatcher) mode toggles inside a single sampler."
+version = "1.0.0"
+license = { file = "LICENSE" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/Alex240z/ComfyUI-DualScheduledLoRA"
+
+[tool.comfy]
+PublisherId = "alex240z"
+DisplayName = "ComfyUI-DualScheduledLoRA"
+Icon = ""
