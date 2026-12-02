@@ -1,4 +1,5 @@
 import contextlib
+import dataclasses
 import json
 import logging
 import math
@@ -13,6 +14,9 @@ import comfy.utils
 import comfy.weight_adapter.lora
 import folder_paths
 from comfy_api.latest import io
+
+WRAPPER_KEY = "dual_scheduled_lora"
+SPECS_ATTACHMENT_KEY = "dual_scheduled_lora_specs"
 
 DEFAULT_SCHEDULE_JSON = json.dumps(
     {
@@ -271,44 +275,69 @@ def extract_hook_groups(base_model, loaded):
     return list(mod_to_entries.items())
 
 
-def _collect_touched_modules(base_model, loaded):
-    """Collect modules (and CombinedLinear peers) whose weights or biases are patched by `loaded`."""
-    touched = set()
-    for k in loaded:
-        param_key = k[0] if isinstance(k, tuple) else k
-        if not isinstance(param_key, str):
+def _patch_lists_identical(a, b):
+    """Compare two ModelPatcher.patches[key] lists by value/identity without triggering Tensor.__eq__."""
+    if a is b:
+        return True
+    if not a and not b:
+        return True
+    if not a or not b or len(a) != len(b):
+        return False
+    for pa, pb in zip(a, b):
+        if pa is pb:
             continue
-        if param_key.endswith(".weight"):
-            mod_path = param_key[: -len(".weight")]
-        elif param_key.endswith(".bias"):
-            mod_path = param_key[: -len(".bias")]
-        else:
-            continue
-        try:
-            mod = comfy.utils.get_attr(base_model, mod_path)
-        except Exception:
-            continue
-        touched.add(mod)
-        group = getattr(mod, "_combined_linear", None)
-        if group is not None:
-            for peer in getattr(group, "linears", ()):
-                touched.add(peer)
-    return touched
+        if len(pa) != len(pb):
+            return False
+        if not (pa[0] == pb[0] and pa[1] is pb[1] and pa[2] == pb[2] and pa[3] == pb[3] and pa[4] is pb[4]):
+            return False
+    return True
 
 
-def _compute_hook_span_flags(plan):
-    """Enable persistent hooks across contiguous baked==0 spans whenever any step in the span uses hooks."""
-    n = len(plan)
+def _restore_loaded_backups_for_model(base_model, extra_patchers=()):
+    """Restore any force-loaded weight/buffer backups on every ModelPatcher targeting `base_model`."""
+    seen = set()
+    patchers = []
+    for p in extra_patchers:
+        if p is not None and id(p) not in seen and getattr(p, "model", None) is base_model:
+            seen.add(id(p))
+            patchers.append(p)
+    for lm in getattr(comfy.model_management, "current_loaded_models", ()):
+        p = getattr(lm, "model", None)
+        if p is not None and id(p) not in seen and getattr(p, "model", None) is base_model:
+            seen.add(id(p))
+            patchers.append(p)
+    for p in patchers:
+        if hasattr(p, "restore_loaded_backups"):
+            p.restore_loaded_backups()
+        elif getattr(p, "backup", None) and hasattr(p, "unpatch_model"):
+            p.unpatch_model(getattr(p, "offload_device", None), unpatch_weights=True)
+
+
+def _find_loaded_patcher_for_model(base_model, fallback=None):
+    """Return the ModelPatcher matching `base_model.current_weight_patches_uuid`, if available."""
+    cur_uuid = getattr(base_model, "current_weight_patches_uuid", None)
+    if cur_uuid is None:
+        return fallback
+    if fallback is not None and getattr(fallback, "model", None) is base_model and getattr(fallback, "patches_uuid", None) == cur_uuid:
+        return fallback
+    for lm in getattr(comfy.model_management, "current_loaded_models", ()):
+        p = getattr(lm, "model", None)
+        if p is not None and getattr(p, "model", None) is base_model and getattr(p, "patches_uuid", None) == cur_uuid:
+            return p
+    return fallback
+
+
+def _compute_hook_span_flags(baked_plan, hook_plan):
+    """Enable persistent hooks across contiguous equal-baked spans whenever any step in the span uses hooks."""
+    n = len(baked_plan)
     flags = [False] * n
     i = 0
     while i < n:
-        if abs(plan[i][0]) >= 1e-8:
-            i += 1
-            continue
+        cur_baked = baked_plan[i]
         j = i
         has_hook = False
-        while j < n and abs(plan[j][0]) < 1e-8:
-            if abs(plan[j][1]) >= 1e-8:
+        while j < n and baked_plan[j] == cur_baked:
+            if any(abs(h) >= 1e-8 for h in hook_plan[j]):
                 has_hook = True
             j += 1
         if has_hook:
@@ -376,9 +405,10 @@ def _merge_single_delta(mod, output, delta, offset):
     return output + d_typed
 
 
-def _apply_hook_entries_inplace(mod, inp, output, entries_gpu, scale_bufs):
+def _apply_hook_entries_inplace(mod, inp, output, entries_gpu, spec_scale_bufs):
     out = output
     for entry in entries_gpu:
+        scale_bufs = spec_scale_bufs[entry["spec_idx"]]
         kind = entry["kind"]
         offset = entry["offset"]
 
@@ -500,16 +530,17 @@ def _resolve_sigma_step_pos(sigma_val, sigmas):
     return best_i
 
 
-def _build_plan_segments(plan):
+def _build_plan_segments(baked_plan, hook_plan):
     segments = []
     start = 0
-    cur = plan[0]
-    for i in range(1, len(plan)):
-        if plan[i] != cur:
+    cur = (baked_plan[0], hook_plan[0])
+    for i in range(1, len(baked_plan)):
+        nxt = (baked_plan[i], hook_plan[i])
+        if nxt != cur:
             segments.append((start, i, cur[0], cur[1]))
             start = i
-            cur = plan[i]
-    segments.append((start, len(plan), cur[0], cur[1]))
+            cur = nxt
+    segments.append((start, len(baked_plan), cur[0], cur[1]))
     return segments
 
 
@@ -521,40 +552,39 @@ def _zeros_like_noise(noise):
     return torch.zeros_like(noise)
 
 
-class _DualScheduledLoraController:
-    """Hybrid per-step controller combining native baked ModelPatcher swaps and persistent CUDA-Graph-safe hooks."""
+@dataclasses.dataclass(frozen=True)
+class _DualLoraSpec:
+    lora_name: str
+    loaded: dict
+    hook_groups: list
+    schedule_str: str
+    strength_scale: float
+    ui_steps: int
+    skip_with_vision: bool
+    preserve_sampler_state: bool
 
-    def __init__(
-        self,
-        diffusion_model,
-        base_mp,
-        loaded,
-        patchers_by_baked,
-        hook_groups,
-        touched_modules,
-        schedule_str,
-        strength_scale,
-        ui_steps,
-        skip_with_vision,
-        preserve_sampler_state,
-    ):
+
+class _DualScheduledLoraCoordinator:
+    """Coordinates one or more DualScheduledLora nodes on top of whatever other LoRAs exist at sample time."""
+
+    def __init__(self, diffusion_model, specs):
         self.diffusion_model = diffusion_model
-        self.base_mp = base_mp
-        self.loaded = loaded
-        self.patchers_by_baked = patchers_by_baked
-        self.hook_groups = hook_groups
-        self.touched_modules = touched_modules
-        self.schedule_str = schedule_str
-        self.strength_scale = float(strength_scale)
-        self.ui_steps = int(ui_steps)
-        self.skip_with_vision = bool(skip_with_vision)
-        self.preserve_sampler_state = bool(preserve_sampler_state)
+        self.specs = list(specs)
+        self.preserve_sampler_state = all(s.preserve_sampler_state for s in self.specs)
+
+        mod_entries = {}
+        for spec_idx, spec in enumerate(self.specs):
+            for mod, entries in spec.hook_groups:
+                mod_entries.setdefault(mod, []).extend((spec_idx, e) for e in entries)
+        self.combined_hook_groups = list(mod_entries.items())
+
+        self._baked_cache = {}
         self._gpu_cache = {}
-        self._scale_bufs = {}
+        self._spec_scale_bufs = []
         self._run_state = None
         self._active_mp = None
-        self._step_hook_strength = None
-        self._forced_hook_strength = None
+        self._step_hook_tuple = None
+        self._forced_hook_tuple = None
         self._step_use_hooks = False
         self._forced_use_hooks = None
         self._hooks_attached = False
@@ -562,17 +592,32 @@ class _DualScheduledLoraController:
         self._saved_force_flags = []
         self._hook_device_dtype = None
 
-    def get_or_build_patcher(self, baked_s):
-        if baked_s in self.patchers_by_baked:
-            return self.patchers_by_baked[baked_s]
-        mp = self.base_mp.clone()
-        if abs(baked_s) >= 1e-8:
-            mp.add_patches(self.loaded, baked_s)
-        self.patchers_by_baked[baked_s] = mp
+    def get_or_build_patcher(self, baked_tuple, guider_mp):
+        if all(abs(b) < 1e-8 for b in baked_tuple):
+            return guider_mp
+        cache_key = (getattr(guider_mp, "patches_uuid", None), baked_tuple)
+        cached = self._baked_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        mp = guider_mp.clone()
+        for wt in (
+            comfy.patcher_extension.WrappersMP.SAMPLER_SAMPLE,
+            comfy.patcher_extension.WrappersMP.PREDICT_NOISE,
+            comfy.patcher_extension.WrappersMP.APPLY_MODEL,
+        ):
+            mp.remove_wrappers_with_key(wt, WRAPPER_KEY)
+        for spec, b in zip(self.specs, baked_tuple):
+            if abs(b) >= 1e-8:
+                patched_keys = mp.add_patches(spec.loaded, b)
+                if not patched_keys:
+                    logging.warning("DualScheduledLora: 0 patches applied for %s at strength=%s", spec.lora_name, b)
+        self._baked_cache[cache_key] = mp
         return mp
 
-    def switch_baked(self, baked_s, guider):
-        target_mp = self.get_or_build_patcher(baked_s)
+    def switch_baked(self, baked_tuple, guider):
+        guider_mp = guider.model_patcher
+        target_mp = self.get_or_build_patcher(baked_tuple, guider_mp)
         if getattr(target_mp.model, "current_weight_patches_uuid", None) == target_mp.patches_uuid:
             self._active_mp = target_mp
             return
@@ -580,23 +625,29 @@ class _DualScheduledLoraController:
         if self._hooks_attached:
             self._detach_hooks(cleanup_graphs=False)
 
+        prev_mp = _find_loaded_patcher_for_model(target_mp.model, fallback=self._active_mp or guider_mp)
         preserved_sigs = {}
         is_dynamic_fn = getattr(target_mp, "is_dynamic", None)
-        if callable(is_dynamic_fn) and is_dynamic_fn() and getattr(target_mp.model, "current_weight_patches_uuid", None) is not None:
-            for m in target_mp.model.modules():
-                if m in self.touched_modules:
-                    continue
+        if callable(is_dynamic_fn) and is_dynamic_fn() and prev_mp is not None:
+            unchanged_modules = set()
+            for name, m in target_mp.model.named_modules():
+                w_key = f"{name}.weight" if name else "weight"
+                b_key = f"{name}.bias" if name else "bias"
+                if (
+                    _patch_lists_identical(prev_mp.patches.get(w_key), target_mp.patches.get(w_key))
+                    and _patch_lists_identical(prev_mp.patches.get(b_key), target_mp.patches.get(b_key))
+                ):
+                    unchanged_modules.add(m)
+            for m in unchanged_modules:
                 sig = getattr(m, "_v_signature", None)
                 if sig is not None and hasattr(m, "_v"):
                     grp = getattr(m, "_combined_linear", None)
-                    if grp is not None and any(lm in self.touched_modules for lm in getattr(grp, "linears", ())):
+                    if grp is not None and any(lm not in unchanged_modules for lm in getattr(grp, "linears", ())):
                         continue
                     preserved_sigs[m] = (m._v, sig)
 
         _cleanup_prefetch_queues()
-        prev_mp = self._active_mp if self._active_mp is not None else (getattr(guider, "model_patcher", None) if guider is not None else None)
-        if prev_mp is not None and prev_mp is not target_mp and hasattr(prev_mp, "restore_loaded_backups"):
-            prev_mp.restore_loaded_backups()
+        _restore_loaded_backups_for_model(target_mp.model, extra_patchers=(self._active_mp, prev_mp, guider_mp))
 
         extra_models = list(getattr(guider, "loaded_models", None) or [])
         comfy.model_management.load_models_gpu([target_mp] + extra_models)
@@ -609,29 +660,36 @@ class _DualScheduledLoraController:
             target_mp.model.current_patcher = guider.model_patcher
         self._active_mp = target_mp
 
+    def _alloc_scale_bufs(self, device, dtype):
+        bufs = []
+        for _ in self.specs:
+            d = {dtype: torch.zeros((), device=device, dtype=dtype)}
+            if dtype != torch.float32:
+                d[torch.float32] = torch.zeros((), device=device, dtype=torch.float32)
+            bufs.append(d)
+        return bufs
+
     def _get_gpu_entries(self, device, dtype):
         key = (device, dtype)
         cached = self._gpu_cache.get(key)
         if cached is not None:
-            if not self._scale_bufs or any(b.device != device for b in self._scale_bufs.values()):
+            if len(self._spec_scale_bufs) != len(self.specs) or any(
+                b.device != device for sdict in self._spec_scale_bufs for b in sdict.values()
+            ):
                 with _pause_malloc_graph():
-                    self._scale_bufs = {dtype: torch.zeros((), device=device, dtype=dtype)}
-                    if dtype != torch.float32:
-                        self._scale_bufs[torch.float32] = torch.zeros((), device=device, dtype=torch.float32)
+                    self._spec_scale_bufs = self._alloc_scale_bufs(device, dtype)
             return cached
 
         with _pause_malloc_graph():
-            self._scale_bufs = {dtype: torch.zeros((), device=device, dtype=dtype)}
-            if dtype != torch.float32:
-                self._scale_bufs[torch.float32] = torch.zeros((), device=device, dtype=torch.float32)
-
+            self._spec_scale_bufs = self._alloc_scale_bufs(device, dtype)
             gpu_groups = []
-            for mod, entries in self.hook_groups:
+            for mod, spec_entries in self.combined_hook_groups:
                 gpu_entries = []
-                for entry in entries:
+                for spec_idx, entry in spec_entries:
                     if entry["kind"] == "diff":
                         gpu_entries.append(
                             {
+                                "spec_idx": spec_idx,
                                 "kind": "diff",
                                 "w_t": entry["weight"].to(device=device, dtype=dtype).t().contiguous(),
                                 "offset": entry["offset"],
@@ -644,6 +702,7 @@ class _DualScheduledLoraController:
                             u_t = entry["up"].to(device=device, dtype=dtype).t().contiguous()
                             gpu_entries.append(
                                 {
+                                    "spec_idx": spec_idx,
                                     "kind": "lora_linear",
                                     "d": d_scaled,
                                     "u_t": u_t,
@@ -653,6 +712,7 @@ class _DualScheduledLoraController:
                         else:
                             gpu_entries.append(
                                 {
+                                    "spec_idx": spec_idx,
                                     "kind": "lora_general",
                                     "d": d_scaled,
                                     "u": entry["up"].to(device=device, dtype=dtype).contiguous(),
@@ -671,9 +731,9 @@ class _DualScheduledLoraController:
             self._detach_hooks(cleanup_graphs=True)
 
         gpu_groups = self._get_gpu_entries(device, dtype)
-        scale_bufs = self._scale_bufs
+        spec_scale_bufs = self._spec_scale_bufs
         for mod, entries_gpu in gpu_groups:
-            def _hook(_mod, inputs, output, _entries=entries_gpu, _sbufs=scale_bufs):
+            def _hook(_mod, inputs, output, _entries=entries_gpu, _sbufs=spec_scale_bufs):
                 return _apply_hook_entries_inplace(_mod, inputs[0], output, _entries, _sbufs)
 
             had_attr = "comfy_force_forward" in mod.__dict__
@@ -702,57 +762,81 @@ class _DualScheduledLoraController:
         self._hooks_attached = False
         self._hook_device_dtype = None
 
-    def _update_scale_bufs(self, s_hook):
-        val = float(s_hook)
-        for buf in self._scale_bufs.values():
-            buf.fill_(val)
+    def _update_scale_bufs(self, hook_tuple):
+        for s_hook, buf_dict in zip(hook_tuple, self._spec_scale_bufs):
+            val = float(s_hook)
+            for buf in buf_dict.values():
+                buf.fill_(val)
 
-    def _clear_run_state(self):
+    def _clear_run_state(self, guider=None):
         self._detach_hooks(cleanup_graphs=True)
+        if guider is not None and self._active_mp is not None and self._active_mp is not guider.model_patcher:
+            try:
+                self.switch_baked(tuple(0.0 for _ in self.specs), guider)
+            except Exception as err:
+                logging.warning("DualScheduledLora: failed to restore base guider patcher after sampling: %s", err)
         self._run_state = None
         self._active_mp = None
-        self._step_hook_strength = None
-        self._forced_hook_strength = None
+        self._baked_cache.clear()
+        self._step_hook_tuple = None
+        self._forced_hook_tuple = None
         self._step_use_hooks = False
         self._forced_use_hooks = None
         self._gpu_cache.clear()
-        self._scale_bufs.clear()
+        self._spec_scale_bufs.clear()
+
+    def _evaluate_plans(self, sigmas, n_steps, conds):
+        has_vision = _conds_have_vision_tokens(conds)
+        per_spec = []
+        for spec in self.specs:
+            if spec.skip_with_vision and has_vision:
+                per_spec.append([(0.0, 0.0)] * n_steps)
+            else:
+                per_spec.append(
+                    evaluate_dual_schedule(
+                        spec.schedule_str,
+                        n_steps,
+                        spec.strength_scale,
+                        sigmas=sigmas,
+                        diffusion_model=self.diffusion_model,
+                        ui_steps=spec.ui_steps,
+                    )
+                )
+        baked_plan = [tuple(per_spec[j][step][0] for j in range(len(self.specs))) for step in range(n_steps)]
+        hook_plan = [tuple(per_spec[j][step][1] for j in range(len(self.specs))) for step in range(n_steps)]
+        return baked_plan, hook_plan
 
     def wrap_sampler_sample(self, executor, guider, sigmas, extra_args, callback, noise, latent_image=None, denoise_mask=None, disable_pbar=False):
         n_steps = int(sigmas.shape[0]) - 1
         if n_steps <= 0:
             return executor(guider, sigmas, extra_args, callback, noise, latent_image, denoise_mask, disable_pbar)
 
-        if self.skip_with_vision and _conds_have_vision_tokens(getattr(guider, "conds", None)):
-            plan = [(0.0, 0.0)] * n_steps
-        else:
-            plan = evaluate_dual_schedule(
-                self.schedule_str,
-                n_steps,
-                self.strength_scale,
-                sigmas=sigmas,
-                diffusion_model=self.diffusion_model,
-                ui_steps=self.ui_steps,
-            )
+        baked_plan, hook_plan = self._evaluate_plans(sigmas, n_steps, getattr(guider, "conds", None))
+        use_hooks_plan = _compute_hook_span_flags(baked_plan, hook_plan)
+        segments = _build_plan_segments(baked_plan, hook_plan)
 
-        use_hooks_plan = _compute_hook_span_flags(plan)
-        segments = _build_plan_segments(plan)
         if self.preserve_sampler_state or len(segments) == 1:
             try:
-                self.switch_baked(plan[0][0], guider)
+                self.switch_baked(baked_plan[0], guider)
                 if len(segments) == 1:
-                    self._forced_hook_strength = plan[0][1]
+                    self._forced_hook_tuple = hook_plan[0]
                     self._forced_use_hooks = use_hooks_plan[0]
-                self._run_state = {"sigmas": sigmas, "plan": plan, "use_hooks": use_hooks_plan, "guider": guider}
+                self._run_state = {
+                    "sigmas": sigmas,
+                    "baked_plan": baked_plan,
+                    "hook_plan": hook_plan,
+                    "use_hooks": use_hooks_plan,
+                    "guider": guider,
+                }
                 return executor(guider, sigmas, extra_args, callback, noise, latent_image, denoise_mask, disable_pbar)
             finally:
-                self._clear_run_state()
+                self._clear_run_state(guider)
 
         try:
             samples = None
-            for seg_idx, (a, b, baked_s, hook_s) in enumerate(segments):
-                self.switch_baked(baked_s, guider)
-                self._forced_hook_strength = hook_s
+            for seg_idx, (a, b, baked_tuple, hook_tuple) in enumerate(segments):
+                self.switch_baked(baked_tuple, guider)
+                self._forced_hook_tuple = hook_tuple
                 self._forced_use_hooks = use_hooks_plan[a]
                 seg_sigmas = sigmas[a : b + 1]
                 seg_extra_args = dict(extra_args)
@@ -767,42 +851,48 @@ class _DualScheduledLoraController:
                 samples = executor(guider, seg_sigmas, seg_extra_args, seg_callback, seg_noise, seg_latent, denoise_mask, disable_pbar)
             return samples
         finally:
-            self._clear_run_state()
+            self._clear_run_state(guider)
 
     def wrap_predict_noise(self, executor, x, timestep, model_options={}, seed=None):
         if self._run_state is not None:
             sigma_val = float(timestep.flatten()[0])
             k = _resolve_sigma_step_pos(sigma_val, self._run_state["sigmas"])
-            baked_s, hook_s = self._run_state["plan"][k]
+            baked_tuple = self._run_state["baked_plan"][k]
+            hook_tuple = self._run_state["hook_plan"][k]
             want_hooks = self._run_state["use_hooks"][k]
-            self.switch_baked(baked_s, self._run_state["guider"])
-            prev_s = self._step_hook_strength
-            prev_h = self._step_use_hooks
-            self._step_hook_strength = hook_s
+            self.switch_baked(baked_tuple, self._run_state["guider"])
+            prev_h = self._step_hook_tuple
+            prev_flag = self._step_use_hooks
+            self._step_hook_tuple = hook_tuple
             self._step_use_hooks = want_hooks
             try:
                 return executor(x, timestep, model_options, seed)
             finally:
-                self._step_hook_strength = prev_s
-                self._step_use_hooks = prev_h
+                self._step_hook_tuple = prev_h
+                self._step_use_hooks = prev_flag
         return executor(x, timestep, model_options, seed)
 
-    def wrap_diffusion_model(self, executor, x, timestep, context, transformer_options={}, minimax_payload=None, **kwargs):
+    def wrap_apply_model(self, executor, x, *args, **kwargs):
         if self._forced_use_hooks is not None:
             want_hooks = self._forced_use_hooks
-            s_hook = self._forced_hook_strength or 0.0
+            hook_tuple = self._forced_hook_tuple or tuple(0.0 for _ in self.specs)
         else:
             want_hooks = self._step_use_hooks
-            s_hook = self._step_hook_strength or 0.0
+            hook_tuple = self._step_hook_tuple or tuple(0.0 for _ in self.specs)
 
-        if not want_hooks or not self.hook_groups:
+        if not want_hooks or not self.combined_hook_groups:
             if self._hooks_attached:
                 self._detach_hooks(cleanup_graphs=True)
-            return executor(x, timestep, context, transformer_options, minimax_payload=minimax_payload, **kwargs)
+            return executor(x, *args, **kwargs)
 
-        self._attach_hooks(x.device, x.dtype)
-        self._update_scale_bufs(s_hook)
-        return executor(x, timestep, context, transformer_options, minimax_payload=minimax_payload, **kwargs)
+        target = getattr(executor, "__self__", None)
+        compute_dtype = target.get_dtype_inference() if callable(getattr(target, "get_dtype_inference", None)) else None
+        if compute_dtype is None:
+            compute_dtype = x.dtype
+
+        self._attach_hooks(x.device, compute_dtype)
+        self._update_scale_bufs(hook_tuple)
+        return executor(x, *args, **kwargs)
 
 
 class DualScheduledLora(io.ComfyNode):
@@ -874,42 +964,45 @@ class DualScheduledLora(io.ComfyNode):
         if not loaded:
             raise ValueError(f"No matching LoRA keys found in {lora_path}")
 
-        ui_steps = max(1, int(steps))
-        scale = float(strength_scale)
-        ui_plan = evaluate_dual_schedule(schedule_json, ui_steps, scale)
-        needed_baked = {b for b, _ in ui_plan}
-        needed_baked.add(0.0)
-
-        base_mp = model.clone()
-        patchers_by_baked = {}
-        for s in needed_baked:
-            mp = base_mp.clone()
-            if abs(s) >= 1e-8:
-                patched_keys = mp.add_patches(loaded, s)
-                if not patched_keys:
-                    logging.warning("DualScheduledLora: 0 patches applied for %s at strength=%s", lora_name, s)
-            patchers_by_baked[s] = mp
-
         hook_groups = extract_hook_groups(model.model, loaded)
-        touched_modules = _collect_touched_modules(model.model, loaded)
-
-        init_baked = ui_plan[0][0] if ui_plan else 0.0
-        out_model = patchers_by_baked[init_baked].clone()
-        diffusion_model = out_model.get_model_object("diffusion_model")
-        controller = _DualScheduledLoraController(
-            diffusion_model=diffusion_model,
-            base_mp=base_mp,
+        spec = _DualLoraSpec(
+            lora_name=lora_name,
             loaded=loaded,
-            patchers_by_baked=patchers_by_baked,
             hook_groups=hook_groups,
-            touched_modules=touched_modules,
             schedule_str=schedule_json,
-            strength_scale=scale,
-            ui_steps=ui_steps,
-            skip_with_vision=skip_with_vision,
-            preserve_sampler_state=preserve_sampler_state,
+            strength_scale=float(strength_scale),
+            ui_steps=max(1, int(steps)),
+            skip_with_vision=bool(skip_with_vision),
+            preserve_sampler_state=bool(preserve_sampler_state),
         )
-        out_model.add_wrapper(comfy.patcher_extension.WrappersMP.SAMPLER_SAMPLE, controller.wrap_sampler_sample)
-        out_model.add_wrapper(comfy.patcher_extension.WrappersMP.PREDICT_NOISE, controller.wrap_predict_noise)
-        out_model.add_wrapper(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, controller.wrap_diffusion_model)
+
+        out_model = model.clone()
+        prev_specs = list(model.get_attachment(SPECS_ATTACHMENT_KEY) or ())
+        specs = prev_specs + [spec]
+        out_model.set_attachments(SPECS_ATTACHMENT_KEY, specs)
+
+        for wt in (
+            comfy.patcher_extension.WrappersMP.SAMPLER_SAMPLE,
+            comfy.patcher_extension.WrappersMP.PREDICT_NOISE,
+            comfy.patcher_extension.WrappersMP.APPLY_MODEL,
+        ):
+            out_model.remove_wrappers_with_key(wt, WRAPPER_KEY)
+
+        diffusion_model = out_model.get_model_object("diffusion_model")
+        coordinator = _DualScheduledLoraCoordinator(diffusion_model=diffusion_model, specs=specs)
+        out_model.add_wrapper_with_key(
+            comfy.patcher_extension.WrappersMP.SAMPLER_SAMPLE,
+            WRAPPER_KEY,
+            coordinator.wrap_sampler_sample,
+        )
+        out_model.add_wrapper_with_key(
+            comfy.patcher_extension.WrappersMP.PREDICT_NOISE,
+            WRAPPER_KEY,
+            coordinator.wrap_predict_noise,
+        )
+        out_model.add_wrapper_with_key(
+            comfy.patcher_extension.WrappersMP.APPLY_MODEL,
+            WRAPPER_KEY,
+            coordinator.wrap_apply_model,
+        )
         return io.NodeOutput(out_model)
