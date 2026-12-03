@@ -1,3 +1,4 @@
+import collections
 import contextlib
 import dataclasses
 import json
@@ -10,6 +11,7 @@ import torch.nn.functional as F
 import comfy.lora
 import comfy.lora_convert
 import comfy.model_management
+import comfy.model_patcher
 import comfy.utils
 import comfy.weight_adapter.lora
 import folder_paths
@@ -17,6 +19,15 @@ from comfy_api.latest import io
 
 WRAPPER_KEY = "dual_scheduled_lora"
 SPECS_ATTACHMENT_KEY = "dual_scheduled_lora_specs"
+_WRAPPER_TYPES = (
+    comfy.patcher_extension.WrappersMP.PREPARE_SAMPLING,
+    comfy.patcher_extension.WrappersMP.SAMPLER_SAMPLE,
+    comfy.patcher_extension.WrappersMP.PREDICT_NOISE,
+    comfy.patcher_extension.WrappersMP.APPLY_MODEL,
+)
+_DUAL_LORA_CACHE_MAX = 8
+_LOWVRAM_PATCH_CACHE_MAX = 4096
+_BAKED_PATCHER_CACHE_MAX = 16
 
 DEFAULT_SCHEDULE_JSON = json.dumps(
     {
@@ -25,7 +36,7 @@ DEFAULT_SCHEDULE_JSON = json.dumps(
     }
 )
 
-_DUAL_LORA_CACHE = {}
+_DUAL_LORA_CACHE = collections.OrderedDict()
 
 
 def _norm_strength(s):
@@ -200,12 +211,14 @@ def _load_lora_sd(lora_path):
     cache_key = (lora_path, mtime)
     cached = _DUAL_LORA_CACHE.get(cache_key)
     if cached is not None:
+        _DUAL_LORA_CACHE.move_to_end(cache_key)
         return cached
 
     sd = comfy.utils.load_torch_file(lora_path, safe_load=True)
     sd = comfy.lora_convert.convert_lora(sd)
-    _DUAL_LORA_CACHE.clear()
     _DUAL_LORA_CACHE[cache_key] = sd
+    while len(_DUAL_LORA_CACHE) > _DUAL_LORA_CACHE_MAX:
+        _DUAL_LORA_CACHE.popitem(last=False)
     return sd
 
 
@@ -293,6 +306,122 @@ def _patch_lists_identical(a, b):
     return True
 
 
+def _patch_list_cache_key(patch_list):
+    """Build a hashable identity key for a ModelPatcher.patches[key] list."""
+    if not patch_list:
+        return ()
+    return tuple(
+        (
+            float(p[0]),
+            id(p[1]),
+            float(p[2]),
+            tuple(p[3]) if isinstance(p[3], list) else p[3],
+            id(p[4]) if p[4] is not None else None,
+        )
+        for p in patch_list
+    )
+
+
+def _get_lowvram_patch_cache(base_model):
+    """Return per-model LRU cache of LowVramPatch instances so host pins survive Bake swaps."""
+    cache = getattr(base_model, "_dsl_lowvram_patch_cache", None)
+    if cache is None:
+        cache = collections.OrderedDict()
+        base_model._dsl_lowvram_patch_cache = cache
+    return cache
+
+
+def _resolve_param_module(base_model, key):
+    """Resolve (module, param_name) for a weight/bias state-dict key, or (None, None)."""
+    parts = key.rsplit(".", 1)
+    if len(parts) != 2 or parts[1] not in ("weight", "bias"):
+        return None, None
+    try:
+        mod = comfy.utils.get_attr(base_model, parts[0])
+    except Exception:
+        return None, None
+    return mod, parts[1]
+
+
+def _seed_lowvram_patch_cache(cache, pin_state, key, patch_list, lvp):
+    if lvp is None or not patch_list or pin_state is None:
+        return
+    ck = (id(pin_state), key, _patch_list_cache_key(patch_list))
+    existing = cache.get(ck)
+    if existing is not None:
+        if bool(lvp.__dict__.get("_pins")) and not bool(existing.__dict__.get("_pins")):
+            cache[ck] = lvp
+        cache.move_to_end(ck)
+        return
+    cache[ck] = lvp
+    while len(cache) > _LOWVRAM_PATCH_CACHE_MAX:
+        cache.popitem(last=False)
+
+
+def _get_or_create_lowvram_patch(cache, pin_state, key, patch_list):
+    ck = (id(pin_state), key, _patch_list_cache_key(patch_list))
+    cached = cache.get(ck)
+    if cached is not None:
+        cache.move_to_end(ck)
+        cached.clear_prepared()
+        cached._pin_state = pin_state
+        return cached
+    lvp = comfy.model_patcher.LowVramPatch(key, {key: list(patch_list)})
+    lvp._pin_state = pin_state
+    cache[ck] = lvp
+    while len(cache) > _LOWVRAM_PATCH_CACHE_MAX:
+        cache.popitem(last=False)
+    return lvp
+
+
+def _seed_existing_lowvram_patches(base_model, patcher, pin_state):
+    """Seed the LowVramPatch cache from an already-loaded ModelPatcher before switching."""
+    if patcher is None or pin_state is None:
+        return
+    cache = _get_lowvram_patch_cache(base_model)
+    for key, patch_list in patcher.patches.items():
+        mod, param_key = _resolve_param_module(base_model, key)
+        if mod is not None and hasattr(mod, "_v"):
+            lvp = getattr(mod, param_key + "_lowvram_function", None)
+            _seed_lowvram_patch_cache(cache, pin_state, key, patch_list, lvp)
+
+
+def _reattach_cached_lowvram_patches(base_model, target_mp):
+    """After a dynamic load, swap newly created LowVramPatch objects for cached pinned ones."""
+    dynamic_pins = getattr(base_model, "dynamic_pins", None)
+    if not dynamic_pins:
+        return
+    pin_state = dynamic_pins.get(target_mp.load_device)
+    if not pin_state or not pin_state.get("hostbufs_initialized"):
+        return
+    cache = _get_lowvram_patch_cache(base_model)
+    for key, patch_list in target_mp.patches.items():
+        mod, param_key = _resolve_param_module(base_model, key)
+        if mod is None or not hasattr(mod, "_v"):
+            continue
+        cur_lvp = getattr(mod, param_key + "_lowvram_function", None)
+        if cur_lvp is None:
+            continue
+        ck = (id(pin_state), key, _patch_list_cache_key(patch_list))
+        cached_lvp = cache.get(ck)
+        if cached_lvp is not None:
+            cache.move_to_end(ck)
+            cached_lvp.clear_prepared()
+            cached_lvp._pin_state = pin_state
+            setattr(mod, param_key + "_lowvram_function", cached_lvp)
+        else:
+            if (
+                hasattr(cur_lvp, "patches")
+                and isinstance(cur_lvp.patches, dict)
+                and key in cur_lvp.patches
+                and len(cur_lvp.patches) > 1
+            ):
+                cur_lvp.patches = {key: list(patch_list)}
+            cache[ck] = cur_lvp
+            while len(cache) > _LOWVRAM_PATCH_CACHE_MAX:
+                cache.popitem(last=False)
+
+
 def _restore_loaded_backups_for_model(base_model, extra_patchers=()):
     """Restore any force-loaded weight/buffer backups on every ModelPatcher targeting `base_model`."""
     seen = set()
@@ -314,17 +443,19 @@ def _restore_loaded_backups_for_model(base_model, extra_patchers=()):
 
 
 def _find_loaded_patcher_for_model(base_model, fallback=None):
-    """Return the ModelPatcher matching `base_model.current_weight_patches_uuid`, if available."""
+    """Return the ModelPatcher matching `base_model.current_weight_patches_uuid`, or None."""
     cur_uuid = getattr(base_model, "current_weight_patches_uuid", None)
     if cur_uuid is None:
-        return fallback
-    if fallback is not None and getattr(fallback, "model", None) is base_model and getattr(fallback, "patches_uuid", None) == cur_uuid:
-        return fallback
+        return None
+    candidates = [getattr(base_model, "_dsl_last_patcher", None), fallback]
+    for p in candidates:
+        if p is not None and getattr(p, "model", None) is base_model and getattr(p, "patches_uuid", None) == cur_uuid:
+            return p
     for lm in getattr(comfy.model_management, "current_loaded_models", ()):
         p = getattr(lm, "model", None)
         if p is not None and getattr(p, "model", None) is base_model and getattr(p, "patches_uuid", None) == cur_uuid:
             return p
-    return fallback
+    return None
 
 
 def _compute_hook_span_flags(baked_plan, hook_plan):
@@ -578,7 +709,7 @@ class _DualScheduledLoraCoordinator:
                 mod_entries.setdefault(mod, []).extend((spec_idx, e) for e in entries)
         self.combined_hook_groups = list(mod_entries.items())
 
-        self._baked_cache = {}
+        self._baked_cache = collections.OrderedDict()
         self._gpu_cache = {}
         self._spec_scale_bufs = []
         self._run_state = None
@@ -598,14 +729,11 @@ class _DualScheduledLoraCoordinator:
         cache_key = (getattr(guider_mp, "patches_uuid", None), baked_tuple)
         cached = self._baked_cache.get(cache_key)
         if cached is not None:
+            self._baked_cache.move_to_end(cache_key)
             return cached
 
         mp = guider_mp.clone()
-        for wt in (
-            comfy.patcher_extension.WrappersMP.SAMPLER_SAMPLE,
-            comfy.patcher_extension.WrappersMP.PREDICT_NOISE,
-            comfy.patcher_extension.WrappersMP.APPLY_MODEL,
-        ):
+        for wt in _WRAPPER_TYPES:
             mp.remove_wrappers_with_key(wt, WRAPPER_KEY)
         for spec, b in zip(self.specs, baked_tuple):
             if abs(b) >= 1e-8:
@@ -613,24 +741,192 @@ class _DualScheduledLoraCoordinator:
                 if not patched_keys:
                     logging.warning("DualScheduledLora: 0 patches applied for %s at strength=%s", spec.lora_name, b)
         self._baked_cache[cache_key] = mp
+        while len(self._baked_cache) > _BAKED_PATCHER_CACHE_MAX:
+            self._baked_cache.popitem(last=False)
         return mp
+
+    def _try_surgical_switch_dynamic(self, prev_mp, target_mp, guider=None):
+        is_dynamic_fn = getattr(target_mp, "is_dynamic", None)
+        if not (callable(is_dynamic_fn) and is_dynamic_fn()) or prev_mp is None:
+            return False
+
+        base_model = target_mp.model
+        prev_uuid = getattr(prev_mp, "patches_uuid", None)
+        if prev_uuid is None or getattr(base_model, "current_weight_patches_uuid", None) != prev_uuid:
+            return False
+        if getattr(base_model, "device", None) != target_mp.load_device:
+            return False
+        dynamic_pins = getattr(base_model, "dynamic_pins", None)
+        pin_state = dynamic_pins.get(target_mp.load_device) if dynamic_pins else None
+        if not pin_state or not pin_state.get("hostbufs_initialized") or not pin_state.get("active"):
+            return False
+        if prev_mp.object_patches != target_mp.object_patches or prev_mp.weight_wrapper_patches != target_mp.weight_wrapper_patches:
+            return False
+
+        changed_keys = [
+            k
+            for k in (set(prev_mp.patches.keys()) | set(target_mp.patches.keys()))
+            if not _patch_lists_identical(prev_mp.patches.get(k), target_mp.patches.get(k))
+        ]
+        if not changed_keys:
+            base_model.current_weight_patches_uuid = target_mp.patches_uuid
+            base_model._dsl_last_patcher = target_mp
+            if guider is not None and hasattr(base_model, "current_patcher"):
+                base_model.current_patcher = guider.model_patcher
+            self._active_mp = target_mp
+            return True
+
+        resolved = []
+        for k in changed_keys:
+            mod, param_key = _resolve_param_module(base_model, k)
+            if mod is None:
+                return False
+            if hasattr(mod, "_v") and k in target_mp.patches:
+                weight, _, _ = comfy.model_patcher.get_key_weight(base_model, k)
+                if weight is None or comfy.lora.calculate_shape(target_mp.patches[k], weight, k) != weight.shape:
+                    return False
+            resolved.append((k, mod, param_key))
+
+        _cleanup_prefetch_queues()
+        cache = _get_lowvram_patch_cache(base_model)
+        for k, mod, param_key in resolved:
+            if hasattr(mod, "_v"):
+                old_patches = prev_mp.patches.get(k)
+                old_lvp = getattr(mod, param_key + "_lowvram_function", None)
+                _seed_lowvram_patch_cache(cache, pin_state, k, old_patches, old_lvp)
+
+                mod._v_signature = None
+                if hasattr(mod, "_v_relayout"):
+                    mod._v_relayout = False
+                grp = getattr(mod, "_combined_linear", None)
+                if grp is not None:
+                    grp._v_weight = None
+                    for peer in getattr(grp, "linears", ()):
+                        peer._v_signature = None
+                        if hasattr(peer, "_v_relayout"):
+                            peer._v_relayout = False
+
+                new_patches = target_mp.patches.get(k)
+                if new_patches:
+                    setattr(
+                        mod,
+                        param_key + "_lowvram_function",
+                        _get_or_create_lowvram_patch(cache, pin_state, k, new_patches),
+                    )
+                else:
+                    setattr(mod, param_key + "_lowvram_function", None)
+            else:
+                if k in target_mp.backup:
+                    bk = target_mp.backup.pop(k)
+                    old_w, _, _ = comfy.model_patcher.get_key_weight(base_model, k)
+                    if old_w is not None:
+                        base_model.model_loaded_weight_memory = max(
+                            0, base_model.model_loaded_weight_memory - old_w.numel() * old_w.element_size()
+                        )
+                    comfy.utils.set_attr_param(base_model, k, bk.weight)
+                target_mp.patch_weight_to_device(k, device_to=target_mp.load_device, force_cast=True)
+                new_w, _, _ = comfy.model_patcher.get_key_weight(base_model, k)
+                if new_w is not None:
+                    base_model.model_loaded_weight_memory += new_w.numel() * new_w.element_size()
+
+        base_model.current_weight_patches_uuid = target_mp.patches_uuid
+        base_model._dsl_last_patcher = target_mp
+        if guider is not None and hasattr(base_model, "current_patcher"):
+            base_model.current_patcher = guider.model_patcher
+        self._active_mp = target_mp
+        return True
+
+    def _try_surgical_switch_static(self, prev_mp, target_mp, guider=None):
+        is_dynamic_fn = getattr(target_mp, "is_dynamic", None)
+        if (callable(is_dynamic_fn) and is_dynamic_fn()) or prev_mp is None:
+            return False
+
+        base_model = target_mp.model
+        prev_uuid = getattr(prev_mp, "patches_uuid", None)
+        if prev_uuid is None or getattr(base_model, "current_weight_patches_uuid", None) != prev_uuid:
+            return False
+        if getattr(base_model, "device", None) != target_mp.load_device:
+            return False
+        if getattr(base_model, "model_lowvram", False) or getattr(base_model, "model_loaded_weight_memory", 0) <= 0:
+            return False
+        if prev_mp.backup is not target_mp.backup:
+            return False
+        if prev_mp.object_patches != target_mp.object_patches or prev_mp.weight_wrapper_patches != target_mp.weight_wrapper_patches:
+            return False
+
+        changed_keys = [
+            k
+            for k in (set(prev_mp.patches.keys()) | set(target_mp.patches.keys()))
+            if not _patch_lists_identical(prev_mp.patches.get(k), target_mp.patches.get(k))
+        ]
+        if not changed_keys:
+            base_model.current_weight_patches_uuid = target_mp.patches_uuid
+            base_model._dsl_last_patcher = target_mp
+            if guider is not None and hasattr(base_model, "current_patcher"):
+                base_model.current_patcher = guider.model_patcher
+            self._active_mp = target_mp
+            return True
+
+        for k in changed_keys:
+            try:
+                weight, _, _ = comfy.model_patcher.get_key_weight(base_model, k)
+            except Exception:
+                return False
+            if weight is None:
+                return False
+            if k in target_mp.patches and comfy.lora.calculate_shape(target_mp.patches[k], weight, k) != weight.shape:
+                return False
+
+        _cleanup_prefetch_queues()
+        for k in changed_keys:
+            if k in target_mp.backup:
+                bk = target_mp.backup.pop(k)
+                if bk.inplace_update:
+                    comfy.utils.copy_to_param(base_model, k, bk.weight)
+                else:
+                    comfy.utils.set_attr_param(base_model, k, bk.weight)
+            if k in target_mp.patches:
+                target_mp.patch_weight_to_device(k, device_to=target_mp.load_device)
+            else:
+                w, _, _ = comfy.model_patcher.get_key_weight(base_model, k)
+                if w is not None and w.device != target_mp.load_device:
+                    comfy.utils.set_attr_param(base_model, k, w.to(device=target_mp.load_device))
+
+        base_model.current_weight_patches_uuid = target_mp.patches_uuid
+        base_model._dsl_last_patcher = target_mp
+        if guider is not None and hasattr(base_model, "current_patcher"):
+            base_model.current_patcher = guider.model_patcher
+        self._active_mp = target_mp
+        return True
 
     def switch_baked(self, baked_tuple, guider):
         guider_mp = guider.model_patcher
         target_mp = self.get_or_build_patcher(baked_tuple, guider_mp)
-        if getattr(target_mp.model, "current_weight_patches_uuid", None) == target_mp.patches_uuid:
+        base_model = target_mp.model
+        if getattr(base_model, "current_weight_patches_uuid", None) == target_mp.patches_uuid:
+            base_model._dsl_last_patcher = target_mp
             self._active_mp = target_mp
             return
 
         if self._hooks_attached:
             self._detach_hooks(cleanup_graphs=False)
 
-        prev_mp = _find_loaded_patcher_for_model(target_mp.model, fallback=self._active_mp or guider_mp)
+        prev_mp = _find_loaded_patcher_for_model(base_model, fallback=self._active_mp or guider_mp)
+        if self._try_surgical_switch_dynamic(prev_mp, target_mp, guider=guider):
+            return
+        if self._try_surgical_switch_static(prev_mp, target_mp, guider=guider):
+            return
+
         preserved_sigs = {}
         is_dynamic_fn = getattr(target_mp, "is_dynamic", None)
-        if callable(is_dynamic_fn) and is_dynamic_fn() and prev_mp is not None:
+        is_dyn = callable(is_dynamic_fn) and is_dynamic_fn()
+        if is_dyn and prev_mp is not None:
+            dynamic_pins = getattr(base_model, "dynamic_pins", None)
+            pin_state = dynamic_pins.get(target_mp.load_device) if dynamic_pins else None
+            _seed_existing_lowvram_patches(base_model, prev_mp, pin_state)
+
             unchanged_modules = set()
-            for name, m in target_mp.model.named_modules():
+            for name, m in base_model.named_modules():
                 w_key = f"{name}.weight" if name else "weight"
                 b_key = f"{name}.bias" if name else "bias"
                 if (
@@ -647,7 +943,7 @@ class _DualScheduledLoraCoordinator:
                     preserved_sigs[m] = (m._v, sig)
 
         _cleanup_prefetch_queues()
-        _restore_loaded_backups_for_model(target_mp.model, extra_patchers=(self._active_mp, prev_mp, guider_mp))
+        _restore_loaded_backups_for_model(base_model, extra_patchers=(self._active_mp, prev_mp, guider_mp))
 
         extra_models = list(getattr(guider, "loaded_models", None) or [])
         comfy.model_management.load_models_gpu([target_mp] + extra_models)
@@ -656,8 +952,12 @@ class _DualScheduledLoraCoordinator:
             if getattr(m, "_v", None) == old_v and getattr(m, "_v_signature", None) is None:
                 m._v_signature = sig
 
-        if guider is not None and hasattr(target_mp.model, "current_patcher"):
-            target_mp.model.current_patcher = guider.model_patcher
+        if is_dyn:
+            _reattach_cached_lowvram_patches(base_model, target_mp)
+
+        base_model._dsl_last_patcher = target_mp
+        if guider is not None and hasattr(base_model, "current_patcher"):
+            base_model.current_patcher = guider.model_patcher
         self._active_mp = target_mp
 
     def _alloc_scale_bufs(self, device, dtype):
@@ -732,6 +1032,7 @@ class _DualScheduledLoraCoordinator:
 
         gpu_groups = self._get_gpu_entries(device, dtype)
         spec_scale_bufs = self._spec_scale_bufs
+        dropped_combined = False
         for mod, entries_gpu in gpu_groups:
             def _hook(_mod, inputs, output, _entries=entries_gpu, _sbufs=spec_scale_bufs):
                 return _apply_hook_entries_inplace(_mod, inputs[0], output, _entries, _sbufs)
@@ -740,7 +1041,18 @@ class _DualScheduledLoraCoordinator:
             prev_val = getattr(mod, "comfy_force_forward", False)
             self._saved_force_flags.append((mod, had_attr, prev_val))
             mod.comfy_force_forward = True
+            grp = getattr(mod, "_combined_linear", None)
+            if grp is not None and getattr(grp, "_v_weight", None) is not None:
+                grp._v_weight = None
+                for peer in getattr(grp, "linears", ()):
+                    peer._v_signature = None
+                    if hasattr(peer, "_v_relayout"):
+                        peer._v_relayout = False
+                dropped_combined = True
             self._hook_handles.append(mod.register_forward_hook(_hook))
+
+        if dropped_combined:
+            _cleanup_prefetch_queues()
 
         self._hooks_attached = True
         self._hook_device_dtype = (device, dtype)
@@ -770,20 +1082,43 @@ class _DualScheduledLoraCoordinator:
 
     def _clear_run_state(self, guider=None):
         self._detach_hooks(cleanup_graphs=True)
-        if guider is not None and self._active_mp is not None and self._active_mp is not guider.model_patcher:
-            try:
-                self.switch_baked(tuple(0.0 for _ in self.specs), guider)
-            except Exception as err:
-                logging.warning("DualScheduledLora: failed to restore base guider patcher after sampling: %s", err)
         self._run_state = None
         self._active_mp = None
-        self._baked_cache.clear()
         self._step_hook_tuple = None
         self._forced_hook_tuple = None
         self._step_use_hooks = False
         self._forced_use_hooks = None
         self._gpu_cache.clear()
         self._spec_scale_bufs.clear()
+
+    def wrap_prepare_sampling(self, executor, model, noise_shape, conds, model_options=None, force_full_load=False, force_offload=False):
+        has_vision = _conds_have_vision_tokens(conds)
+        baked_0 = []
+        for spec in self.specs:
+            if spec.skip_with_vision and has_vision:
+                baked_0.append(0.0)
+            else:
+                plan0 = evaluate_dual_schedule(spec.schedule_str, max(1, spec.ui_steps), spec.strength_scale)
+                baked_0.append(plan0[0][0] if plan0 else 0.0)
+        baked_0 = tuple(baked_0)
+
+        target_mp = self.get_or_build_patcher(baked_0, model)
+        base_model = target_mp.model
+        is_dynamic_fn = getattr(target_mp, "is_dynamic", None)
+        is_dyn = callable(is_dynamic_fn) and is_dynamic_fn()
+        if is_dyn:
+            dynamic_pins = getattr(base_model, "dynamic_pins", None)
+            pin_state = dynamic_pins.get(target_mp.load_device) if dynamic_pins else None
+            prev_mp = _find_loaded_patcher_for_model(base_model, fallback=model)
+            _seed_existing_lowvram_patches(base_model, prev_mp, pin_state)
+            if prev_mp is not None and getattr(base_model, "current_weight_patches_uuid", None) != target_mp.patches_uuid:
+                self._try_surgical_switch_dynamic(prev_mp, target_mp, guider=None)
+
+        result = executor(target_mp, noise_shape, conds, model_options=model_options, force_full_load=force_full_load, force_offload=force_offload)
+        if is_dyn:
+            _reattach_cached_lowvram_patches(base_model, target_mp)
+        base_model._dsl_last_patcher = target_mp
+        return result
 
     def _evaluate_plans(self, sigmas, n_steps, conds):
         has_vision = _conds_have_vision_tokens(conds)
@@ -981,15 +1316,16 @@ class DualScheduledLora(io.ComfyNode):
         specs = prev_specs + [spec]
         out_model.set_attachments(SPECS_ATTACHMENT_KEY, specs)
 
-        for wt in (
-            comfy.patcher_extension.WrappersMP.SAMPLER_SAMPLE,
-            comfy.patcher_extension.WrappersMP.PREDICT_NOISE,
-            comfy.patcher_extension.WrappersMP.APPLY_MODEL,
-        ):
+        for wt in _WRAPPER_TYPES:
             out_model.remove_wrappers_with_key(wt, WRAPPER_KEY)
 
         diffusion_model = out_model.get_model_object("diffusion_model")
         coordinator = _DualScheduledLoraCoordinator(diffusion_model=diffusion_model, specs=specs)
+        out_model.add_wrapper_with_key(
+            comfy.patcher_extension.WrappersMP.PREPARE_SAMPLING,
+            WRAPPER_KEY,
+            coordinator.wrap_prepare_sampling,
+        )
         out_model.add_wrapper_with_key(
             comfy.patcher_extension.WrappersMP.SAMPLER_SAMPLE,
             WRAPPER_KEY,

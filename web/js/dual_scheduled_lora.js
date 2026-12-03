@@ -461,7 +461,9 @@ function attachDualScheduleEditor(node, getSteps, getScale) {
     hideBackingWidget(backingWidget);
 
     let currentSteps = clampSteps(getSteps(), 6);
-    const parsed0 = parseScheduleJson(backingWidget.value);
+    let lastSyncedJson = backingWidget.value;
+    let isCommitting = false;
+    const parsed0 = parseScheduleJson(lastSyncedJson);
     let values = resampleStrengths(parsed0.strengths, currentSteps);
     let modes = resampleModes(parsed0.modes, currentSteps);
     let selectedStep = 0;
@@ -891,9 +893,16 @@ function attachDualScheduleEditor(node, getSteps, getScale) {
     });
 
     function commit() {
-        backingWidget.value = serializeSchedule(values, modes);
+        const serialized = serializeSchedule(values, modes);
+        lastSyncedJson = serialized;
+        backingWidget.value = serialized;
         if (backingWidget.callback) {
-            backingWidget.callback(backingWidget.value);
+            isCommitting = true;
+            try {
+                backingWidget.callback(backingWidget.value);
+            } finally {
+                isCommitting = false;
+            }
         }
         app.graph?.setDirtyCanvas(true, false);
     }
@@ -1264,16 +1273,30 @@ function attachDualScheduleEditor(node, getSteps, getScale) {
     updateResponsiveLayout();
     requestAnimationFrame(draw);
 
+    function syncFromWidget() {
+        currentSteps = clampSteps(getSteps(), 6);
+        lastSyncedJson = backingWidget.value;
+        const parsed = parseScheduleJson(lastSyncedJson);
+        values = resampleStrengths(parsed.strengths, currentSteps);
+        modes = resampleModes(parsed.modes, currentSteps);
+        if (hoverStep >= values.length) hoverStep = -1;
+        syncInspector();
+        draw();
+    }
+
     return {
-        syncFromWidget() {
-            currentSteps = clampSteps(getSteps(), 6);
-            const parsed = parseScheduleJson(backingWidget.value);
-            values = resampleStrengths(parsed.strengths, currentSteps);
-            modes = resampleModes(parsed.modes, currentSteps);
-            syncInspector();
-            draw();
+        syncFromWidget,
+        hasExternalChange() {
+            return backingWidget.value !== lastSyncedJson;
+        },
+        isCommitting() {
+            return isCommitting;
         },
         onParamsChanged() {
+            if (backingWidget.value !== lastSyncedJson) {
+                syncFromWidget();
+                return;
+            }
             const nextSteps = clampSteps(getSteps(), 6);
             if (nextSteps !== currentSteps) {
                 const parsed = parseScheduleJson(backingWidget.value);
@@ -1323,9 +1346,16 @@ app.registerExtension({
                 const sc = getScale();
                 const colors = getModeColors();
                 const prev = this._dslLastResolved;
+                const scheduleChanged = Boolean(this._dslEditor?.hasExternalChange?.());
                 const paramsChanged = s !== prev.steps || Math.abs(sc - prev.scale) > 1e-6;
                 const themeChanged = colors.hook !== prev.hookColor || colors.bake !== prev.bakeColor;
-                if (paramsChanged) {
+                if (scheduleChanged) {
+                    prev.steps = s;
+                    prev.scale = sc;
+                    prev.hookColor = colors.hook;
+                    prev.bakeColor = colors.bake;
+                    this._dslEditor?.syncFromWidget();
+                } else if (paramsChanged) {
                     prev.steps = s;
                     prev.scale = sc;
                     prev.hookColor = colors.hook;
@@ -1338,15 +1368,21 @@ app.registerExtension({
                 }
             };
 
-            for (const watchName of ["steps", "strength_scale"]) {
+            for (const watchName of ["steps", "strength_scale", "schedule_json"]) {
                 const w = this.widgets?.find((x) => x.name === watchName);
                 if (w) {
-                    const origCb = w.callback;
-                    w.callback = (...args) => {
-                        const res = origCb ? origCb.apply(w, args) : undefined;
-                        this._dslSyncUpstream();
-                        return res;
-                    };
+                    try {
+                        const origCb = w.callback;
+                        w.callback = (...args) => {
+                            const res = origCb ? origCb.apply(w, args) : undefined;
+                            if (!(watchName === "schedule_json" && this._dslEditor?.isCommitting?.())) {
+                                this._dslSyncUpstream();
+                            }
+                            return res;
+                        };
+                    } catch {
+                        // Read-only callback view; polling and onDrawForeground handle updates.
+                    }
                 }
             }
 
